@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"net"
 	"net/http"
 	"os"
@@ -1064,6 +1065,9 @@ type h2ServerStreamConn struct {
 
 func (c *h2ServerStreamConn) Read(b []byte) (int, error) {
 	n, err := c.r.Read(b)
+	if err != nil && c.closed.Load() && strings.Contains(err.Error(), "body closed by handler") {
+		return n, io.EOF
+	}
 	return n, c.dl.fix(0, err)
 }
 func (c *h2ServerStreamConn) Write(b []byte) (int, error) {
