@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Nexus Tunnel v5.2.0 — Next-Gen Mux-Free Anti-DPI Ecosystem</title>
+  <style>
+    :root { --bg:#0b0f19; --card:#121826; --border:#1f2937; --text:#e5e7eb; --muted:#9ca3af; --accent:#38bdf8; --green:#22c55e; --yellow:#f59e0b; --red:#ef4444; }
+    * { box-sizing:border-box; font-family:system-ui,-apple-system,'Segoe UI',Tahoma,sans-serif; }
+    body { margin:0; background:var(--bg); color:var(--text); padding:20px; }
+    .container { max-width:1150px; margin:0 auto; }
+    header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:24px; border-bottom:1px solid var(--border); padding-bottom:14px; }
+    h1 { margin:0; font-size:1.4rem; display:flex; align-items:center; gap:10px; }
+    .badge { font-size:0.78rem; padding:4px 10px; border-radius:999px; background:rgba(56,189,248,0.15); color:var(--accent); border:1px solid rgba(56,189,248,0.3); }
+    button.danger { cursor:pointer; border:1px solid rgba(239,68,68,0.4); color:var(--red); background:rgba(239,68,68,0.08); padding:8px 14px; border-radius:8px; font-weight:600; }
+    button.danger:hover { background:var(--red); color:#fff; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:14px; margin-bottom:22px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; }
+    .card-title { font-size:0.84rem; color:var(--muted); margin-bottom:6px; }
+    .card-val { font-size:1.5rem; font-weight:700; }
+    table { width:100%; border-collapse:collapse; margin-top:8px; font-size:0.9rem; }
+    th,td { text-align:right; padding:10px; border-bottom:1px solid var(--border); }
+    th { color:var(--muted); font-weight:600; }
+    .pill { display:inline-block; padding:3px 8px; border-radius:6px; font-size:0.78rem; font-weight:600; }
+    .healthy { background:rgba(34,197,94,0.15); color:var(--green); }
+    .degraded,.unknown { background:rgba(245,158,11,0.15); color:var(--yellow); }
+    .down { background:rgba(239,68,68,0.15); color:var(--red); }
+    .events { max-height:340px; overflow-y:auto; font-family:ui-monospace,monospace; font-size:0.82rem; direction:ltr; text-align:left; }
+    .ev-row { padding:7px 10px; border-bottom:1px solid rgba(255,255,255,0.04); display:flex; gap:10px; }
+    .ev-time { color:var(--muted); min-width:70px; }
+    .ev-type { font-weight:700; color:var(--accent); min-width:190px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>⚡ Nexus Tunnel v5.2.0 <span id="roleBadge" class="badge">Connecting...</span> <span id="tierBadge" class="badge">—</span></h1>
+      <button class="danger" onclick="triggerReset()">🧹 پاک‌سازی کش و بازنشانی آمار</button>
+    </header>
+    <div class="grid">
+      <div class="card"><div class="card-title">پروتکل فعال فعلی</div><div class="card-val" id="activeProto">—</div></div>
+      <div class="card"><div class="card-title">کانکشن‌های فعال (TCP / UDP)</div><div class="card-val" id="activeFlows">0 / 0</div></div>
+      <div class="card"><div class="card-title">پروب‌های DPI ریدایرکت‌شده</div><div class="card-val" id="probesBlocked">0</div></div>
+      <div class="card"><div class="card-title">اتصال پنل</div><div class="card-val" id="wsStatus" style="color:var(--yellow)">در حال اتصال</div></div>
+    </div>
+    <div class="card" style="margin-bottom:20px;">
+      <div class="card-title">وضعیت زنده ترنسپورت‌های نسل ۵ (Zero-smux Direct + Native H2 + AES-GCM QUIC)</div>
+      <table>
+        <thead><tr><th>پروتکل</th><th>وضعیت</th><th>استخر/لاین</th><th>RTT (ms)</th><th>جیتر (ms)</th><th>خطای پروب (%)</th><th>فلپ</th><th>آخرین خطا</th></tr></thead>
+        <tbody id="protoTable"></tbody>
+      </table>
+    </div>
+    <div class="card">
+      <div class="card-title">رویدادهای زنده</div>
+      <div id="eventLog" class="events"></div>
+    </div>
+  </div>
+  <script>
+    const token = new URLSearchParams(location.search).get('token') || '';
+    const hdrs = token ? { 'Authorization': 'Bearer ' + token } : {};
+    function render(s) {
+      document.getElementById('roleBadge').textContent = (s.role || 'node').toUpperCase() + ' [' + (s.instance || 'default') + ']';
+      if (s.auto_tune) document.getElementById('tierBadge').textContent = `${s.auto_tune.tier} | pool=${s.auto_tune.direct_pool_size}`;
+      document.getElementById('activeProto').textContent = s.active_protocol || '—';
+      document.getElementById('activeFlows').textContent = `${s.active_tcp || 0} / ${s.active_udp || 0}`;
+      document.getElementById('probesBlocked').textContent = s.probes_blocked || 0;
+      const tb = document.getElementById('protoTable');
+      tb.innerHTML = '';
+      (s.protocols || []).forEach(p => {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td><b>${p.protocol}</b></td><td><span class="pill ${p.state}">${p.state}</span></td><td>${p.live_lanes||0}</td><td>${(p.rtt_ms||0).toFixed(1)}</td><td>${(p.jitter_ms||0).toFixed(2)}</td><td>${(p.probe_fail_pct||0).toFixed(2)}%</td><td>${p.flaps||0}</td><td style="direction:ltr;text-align:left;color:var(--muted)">${p.last_error||'—'}</td>`;
+        tb.appendChild(tr);
+      });
+    }
+    function addEv(ev) {
+      const box = document.getElementById('eventLog');
+      const r = document.createElement('div');
+      r.className = 'ev-row';
+      const t = ev.timestamp ? new Date(ev.timestamp).toLocaleTimeString('en-GB') : '';
+      r.innerHTML = `<span class="ev-time">${t}</span><span class="ev-type">${ev.type}</span><span>${ev.message}</span>`;
+      box.prepend(r);
+      while (box.children.length > 150) box.removeChild(box.lastChild);
+    }
+    async function init() {
+      const a = await fetch('/api/status', { headers: hdrs }); if (a.ok) render(await a.json());
+      const b = await fetch('/api/events', { headers: hdrs }); if (b.ok) (await b.json()).forEach(addEv);
+    }
+    function connect() {
+      const pr = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${pr}//${location.host}/ws?token=${encodeURIComponent(token)}`);
+      ws.onopen = () => { const e = document.getElementById('wsStatus'); e.textContent = 'متصل'; e.style.color = 'var(--green)'; };
+      ws.onmessage = m => { const d = JSON.parse(m.data); if (d.kind === 'snapshot') render(d.data); if (d.kind === 'event') addEv(d.data); };
+      ws.onclose = () => { const e = document.getElementById('wsStatus'); e.textContent = 'قطع'; e.style.color = 'var(--red)'; setTimeout(connect, 2500); };
+    }
+    async function triggerReset() {
+      if (!confirm('کش و آمار تانل ریست شوند؟')) return;
+      await fetch('/api/reset?restore_os=false', { method: 'POST', headers: hdrs });
+      document.getElementById('eventLog').innerHTML = '';
+    }
+    init(); connect();
+  </script>
+</body>
+</html>

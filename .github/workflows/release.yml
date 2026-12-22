@@ -1,0 +1,75 @@
+name: Build & Publish Release Binaries
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.0"
+
+      - name: Run vet and race tests
+        run: |
+          go mod tidy
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Build static linux-amd64 & linux-arm64 release tarballs
+        run: |
+          mkdir -p dist
+          for ARCH in amd64 arm64; do
+            STAGE="dist/stage-${ARCH}"
+            mkdir -p "${STAGE}"
+            echo "Building static binaries for linux/${ARCH}..."
+            CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" go build -trimpath -ldflags="-s -w" -o "${STAGE}/nexus-edge"  ./cmd/edge
+            CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" go build -trimpath -ldflags="-s -w" -o "${STAGE}/nexus-core"  ./cmd/core
+            CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" go build -trimpath -ldflags="-s -w" -o "${STAGE}/nexus-bench" ./cmd/nexus-bench
+            CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" go build -trimpath -ldflags="-s -w" -o "${STAGE}/nexus-sni"   ./cmd/nexus-sni
+            cp scripts/nexus.sh "${STAGE}/nexus"
+            cp config.example.yaml "${STAGE}/config.example.yaml"
+            chmod +x "${STAGE}/nexus" "${STAGE}/nexus-edge" "${STAGE}/nexus-core" "${STAGE}/nexus-bench" "${STAGE}/nexus-sni"
+            tar -C "${STAGE}" -czf "dist/nexus-tunnel-linux-${ARCH}.tar.gz" \
+              nexus nexus-edge nexus-core nexus-bench nexus-sni config.example.yaml
+            rm -rf "${STAGE}"
+          done
+          (cd dist && sha256sum nexus-tunnel-linux-*.tar.gz > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER="$(grep -m1 '^VERSION=' scripts/nexus.sh | cut -d'"' -f2)"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${VER}"
+          fi
+          echo "Publishing release tag: ${TAG}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              dist/nexus-tunnel-linux-amd64.tar.gz \
+              dist/nexus-tunnel-linux-arm64.tar.gz \
+              dist/SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              dist/nexus-tunnel-linux-amd64.tar.gz \
+              dist/nexus-tunnel-linux-arm64.tar.gz \
+              dist/SHA256SUMS.txt \
+              --title "Nexus Tunnel ${TAG}" \
+              --notes "Pre-built static Linux binaries (amd64 & arm64, CGO_ENABLED=0) with SHA256SUMS. Zero Go required on target servers."
+          fi
