@@ -71,9 +71,9 @@ func BuildProfile(cpus int, ramMB, nofile uint64) Profile {
 		p.Tier = TierMicro
 		p.UDPSockBufBytes = 2 << 20
 		p.TCPNotsentLowat = 65536
-		p.DirectPoolSize = 10
-		p.H2Conns = 3
-		p.H2IdleStreams = 8
+		p.DirectPoolSize = 12
+		p.H2Conns = 4
+		p.H2IdleStreams = 10
 		p.QUICConns = 2
 		p.QUICInitStreamWin = 2 << 20
 		p.QUICMaxStreamWin = 8 << 20
@@ -87,9 +87,9 @@ func BuildProfile(cpus int, ramMB, nofile uint64) Profile {
 		p.Tier = TierStandard
 		p.UDPSockBufBytes = 4 << 20
 		p.TCPNotsentLowat = 65536
-		p.DirectPoolSize = 18
-		p.H2Conns = 4
-		p.H2IdleStreams = 12
+		p.DirectPoolSize = 24
+		p.H2Conns = 6
+		p.H2IdleStreams = 16
 		p.QUICConns = 2
 		p.QUICInitStreamWin = 2 << 20
 		p.QUICMaxStreamWin = 16 << 20
@@ -103,9 +103,9 @@ func BuildProfile(cpus int, ramMB, nofile uint64) Profile {
 		p.Tier = TierHighPerf
 		p.UDPSockBufBytes = 6 << 20
 		p.TCPNotsentLowat = 65536
-		p.DirectPoolSize = 24
-		p.H2Conns = 6
-		p.H2IdleStreams = 16
+		p.DirectPoolSize = 32
+		p.H2Conns = 8
+		p.H2IdleStreams = 24
 		p.QUICConns = 3
 		p.QUICInitStreamWin = 4 << 20
 		p.QUICMaxStreamWin = 24 << 20
@@ -119,9 +119,9 @@ func BuildProfile(cpus int, ramMB, nofile uint64) Profile {
 		p.Tier = TierDedicated
 		p.UDPSockBufBytes = 8 << 20
 		p.TCPNotsentLowat = 98304
-		p.DirectPoolSize = 32
-		p.H2Conns = 8
-		p.H2IdleStreams = 24
+		p.DirectPoolSize = 44
+		p.H2Conns = 10
+		p.H2IdleStreams = 32
 		p.QUICConns = 4
 		p.QUICInitStreamWin = 4 << 20
 		p.QUICMaxStreamWin = 32 << 20
@@ -155,7 +155,7 @@ func (p Profile) SysctlConfig() string {
 	if p.Tier == TierMicro {
 		maxBuf = 6 << 20
 	}
-	return fmt.Sprintf(`# Managed by Nexus Tunnel v5.2.0 (tier=%s, ram=%dMB, cpu=%d)
+	return fmt.Sprintf(`# Managed by Nexus Tunnel v5.2.1 (tier=%s, ram=%dMB, cpu=%d)
 net.core.default_qdisc=fq_codel
 net.ipv4.tcp_congestion_control=bbr
 net.core.rmem_default=524288

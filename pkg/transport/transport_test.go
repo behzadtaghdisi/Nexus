@@ -324,3 +324,22 @@ func TestDirectEdgeRegistryRejectsLateConnAfterClose(t *testing.T) {
 		t.Fatalf("closed session was resurrected! created=%d", created)
 	}
 }
+
+// Regression for v5.2.1: XHTTP2EdgeRegistry must NOT announce a session to failover
+// before a real HTTP/2 stream arrives (prevents premature lanes=0 failovers).
+func TestXHTTP2EdgeDoesNotAnnounceEmptySession(t *testing.T) {
+	announced := 0
+	reg := NewXHTTP2EdgeRegistry(func(s core.Session) {
+		announced++
+	})
+	defer reg.CloseAll()
+
+	sid := randomSessionID()
+	sess := reg.getOrCreate(sid)
+	if sess == nil || announced != 0 {
+		t.Fatalf("session should not be announced before first stream: sess=%v announced=%d", sess, announced)
+	}
+	if !sess.markAnnounced() || sess.markAnnounced() {
+		t.Fatalf("markAnnounced must succeed exactly once")
+	}
+}

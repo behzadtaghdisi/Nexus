@@ -1,8 +1,8 @@
-# ⚡ Nexus Tunnel v5.2.0 — Next-Gen Mux-Free Anti-DPI Reverse Tunnel Ecosystem
+# ⚡ Nexus Tunnel v5.2.1 — Next-Gen Mux-Free Anti-DPI Reverse Tunnel Ecosystem
 
-معماری نسل ۵ (**v5.2.0**) با **حذف کامل `smux`**، ۳ پروتکل مدرن و مکمل (بدون تکرار و بدون Double-Muxing)، احراز هویت دوطرفه EKM، `SessionID` کاملاً تصادفی، فیلور سطح-لاین، اسکنر SNIهای زیرخاکی/ساب‌نت و کنترل واقعی Bufferbloat با `CAKE bandwidth`.
+معماری نسل ۵ (**v5.2.1**) با **حذف کامل `smux`**، ۳ پروتکل مدرن و مکمل (بدون تکرار و بدون Double-Muxing)، احراز هویت دوطرفه EKM، `SessionID` کاملاً تصادفی، فیلور سطح-لاین، اسکنر SNIهای زیرخاکی/ساب‌نت و کنترل واقعی Bufferbloat با `CAKE bandwidth`.
 
-## ✨ تحول کلیدی نسخه v5.2.0
+## ✨ تحول کلیدی نسخه v5.2.1
 - **اکوسیستم ۳پروتکله مدرن و بدون `smux`:**
   1. **`reality-direct` (اصلی):** استخر از پیش آماده‌شده ۱-به-۱ (`10–32` کانکشن uTLS 1.3) + تکه‌تکه‌کردن دقیق نام دامنه SNI + **پدینگ الگوریتمی AnyTLS روی ۶ پکت اول** (ضد TLS-in-TLS) + **Half-Close واقعی دوطرفه (`CloseWrite`)** + چرخش Hitless فقط روی کانکشن‌های بیکار (صفر قطع روی SSH/OpenVPN!).
   2. **`xhttp-h2` (پشتیبان HTTP/2 بومی):** استخر `3–8` اتصال مستقل HTTP/2 + استریم‌های بومی 0-RTT (بدون `smux` روی HTTP/2!) + پروب و حذف مستقل هر اتصال H2 خراب + صفر نشت اتصال TCP.
@@ -19,7 +19,7 @@
 ## 🚀 نصب و پوش به GitHub
 ```bash
 rm -rf nexus-tunnel
-unzip -o nexus-tunnel-v5.2.0.zip
+unzip -o nexus-tunnel-v5.2.1.zip
 cd nexus-tunnel
 chmod +x scripts/push-to-github.sh
 ./scripts/push-to-github.sh

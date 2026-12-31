@@ -1,5 +1,5 @@
 # ============================================================
-# Nexus Tunnel v5.2.0 — Next-Gen Mux-Free Anti-DPI Ecosystem
+# Nexus Tunnel v5.2.1 — Next-Gen Mux-Free Anti-DPI Ecosystem
 # ============================================================
 
 role: "edge" # "edge" (Iran) or "core" (Foreign)

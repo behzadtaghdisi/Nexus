@@ -86,14 +86,22 @@ func (f *HelloFragConn) Write(p []byte) (int, error) {
 		return f.Conn.Write(p)
 	}
 
+	if nd, ok := f.Conn.(interface{ SetNoDelay(bool) error }); ok {
+		_ = nd.SetNoDelay(true)
+	}
+
 	var cuts []int
 	if sniStart, sniEnd, ok := findSNIHostnameBounds(p); ok && sniEnd-sniStart >= 4 {
-		// Segment 1 ends right in the middle of the SNI hostname (randomized within middle 50%)
+		// Segment 1 cuts inside the SNI hostname (randomized within middle 50%)
 		span := sniEnd - sniStart
 		midSplit := sniStart + randRange(max(1, span/4), max(2, (span*3)/4))
-		// Segment 2 carries the remainder of the SNI + 20-80B of extensions
-		seg2End := min(len(p)-1, sniEnd+randRange(20, 80))
-		if midSplit > 0 && midSplit < seg2End && seg2End < len(p) {
+		// Segment 2 carries remainder of SNI + 12-48B
+		seg2End := min(len(p)-2, sniEnd+randRange(12, 48))
+		// Segment 3 splits extensions mid-way so stateful reassemblers see jittered segments
+		seg3End := min(len(p)-1, seg2End+randRange(24, 96))
+		if midSplit > 0 && midSplit < seg2End && seg2End < seg3End && seg3End < len(p) {
+			cuts = []int{midSplit, seg2End, seg3End, len(p)}
+		} else if midSplit > 0 && midSplit < seg2End && seg2End < len(p) {
 			cuts = []int{midSplit, seg2End, len(p)}
 		}
 	}

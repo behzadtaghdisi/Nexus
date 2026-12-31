@@ -258,8 +258,8 @@ func (s *DirectSession) removeCoreIdleConn(c net.Conn) {
 	cnt := int64(len(s.idleConns))
 	s.idleCount.Store(cnt)
 	s.mu.Unlock()
-	if cnt <= 2 {
-		// Pool dipped low under burst: enable 1.5x adaptive burst sizing for 60s
+	if cnt <= 3 {
+		// Pool dipped low under burst: enable 2x adaptive burst sizing for 60s
 		s.burstUntil.Store(time.Now().Add(60 * time.Second).UnixNano())
 	}
 	s.triggerReplenish()
@@ -343,8 +343,8 @@ func (s *DirectSession) startCoreReplenisher() {
 	go func() {
 		tk := time.NewTicker(2 * time.Second)
 		defer tk.Stop()
-		// P0-4 fix: 12 concurrent dial slots + adaptive 1.5x burst target
-		sem := make(chan struct{}, 12)
+		// 16 concurrent dial slots + adaptive 2x burst target for 200+ flow surges
+		sem := make(chan struct{}, 16)
 		for {
 			select {
 			case <-s.closed:
@@ -357,14 +357,14 @@ func (s *DirectSession) startCoreReplenisher() {
 			}
 			target := s.tr.cfg.PoolSize
 			if time.Now().UnixNano() < s.burstUntil.Load() {
-				target = target + target/2
+				target = target * 2
 			}
 			missing := target - int(s.idleCount.Load())
 			if missing <= 0 {
 				continue
 			}
-			if missing > 12 {
-				missing = 12
+			if missing > 16 {
+				missing = 16
 			}
 			for i := 0; i < missing; i++ {
 				select {
@@ -614,17 +614,31 @@ func (s *DirectSession) ProbeLanes(ctx context.Context, probe core.LaneProbeFunc
 		// Pool is momentarily busy serving active flows; do not steal the last idle conn!
 		return 1, 1, 0, nil
 	}
-	st, oerr := s.OpenControlStream(ctx)
-	if oerr != nil {
-		return 0, max(1, s.LiveLanes()), 0, oerr
+	maxTries := 1
+	if !s.isServer {
+		// On Core, retry once on a fresh control dial/SNI if a single random DPI RST
+		// hits the probe so active user flows aren't falsely marked degraded.
+		maxTries = 2
 	}
-	defer st.Close()
-	rtt, perr := probe(ctx, st)
-	if perr != nil {
-		return 0, max(1, s.LiveLanes()), 0, perr
+	var lastErr error
+	for attempt := 0; attempt < maxTries; attempt++ {
+		if ctx.Err() != nil {
+			break
+		}
+		st, oerr := s.OpenControlStream(ctx)
+		if oerr != nil {
+			lastErr = oerr
+			continue
+		}
+		rtt, perr := probe(ctx, st)
+		_ = st.Close()
+		if perr == nil {
+			lanes := max(1, s.LiveLanes())
+			return lanes, lanes, rtt, nil
+		}
+		lastErr = perr
 	}
-	lanes := max(1, s.LiveLanes())
-	return lanes, lanes, rtt, nil
+	return 0, max(1, s.LiveLanes()), 0, lastErr
 }
 
 func (s *DirectSession) Drain(timeout time.Duration) error {

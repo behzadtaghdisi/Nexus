@@ -1,5 +1,11 @@
 # Changelog
 
+## v5.2.1 — Battle-Hardened Max-DPI `xhttp-h2`, Auto-Reload Updater, Automatic `Latest` Release & OpenVPN Revert
+
+- **Max-DPI `xhttp-h2` Overhaul:** Browser-identical ALPN (`["h2", "http/1.1"]`), `DisableCompression: true`, dynamic query + `X-Padding`, faster blackhole detection (`8s/4s`), immediate eviction on `context.DeadlineExceeded`, 3-lane control stream retry, 4-7m proactive lane rotation, and delayed Edge session announcement until first real stream arrives (eliminates `lanes=0` loops).
+- **`reality-direct` & Fragmentation:** 2x adaptive burst pool (16 dial slots), larger tier pools in `autotune`, 1 retry on Core control probes against random DPI RSTs, and 4-segment `TCP_NODELAY` ClientHello SNI fragmentation.
+- **Updater, CI & Operations:** Auto-Reload via `exec /usr/local/bin/nexus`, cache-busted tag resolution on mirrors, automatic `--latest` in `.github/workflows/release.yml`, OpenVPN `sndbuf 0 / rcvbuf 0` + 1-click Revert, and `time-sync.target` + `StartLimitIntervalSec=0` in systemd units.
+
 ## v5.2.0 — Clean Wartime Removal, Instant Burst Spillover, RTT-Aware SNI Pool & Dashboard Hardening
 
 ### Core & Anti-DPI Upgrades

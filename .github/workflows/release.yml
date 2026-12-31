@@ -65,11 +65,13 @@ jobs:
               dist/nexus-tunnel-linux-arm64.tar.gz \
               dist/SHA256SUMS.txt \
               --clobber
+            gh release edit "${TAG}" --latest
           else
             gh release create "${TAG}" \
               dist/nexus-tunnel-linux-amd64.tar.gz \
               dist/nexus-tunnel-linux-arm64.tar.gz \
               dist/SHA256SUMS.txt \
+              --latest \
               --title "Nexus Tunnel ${TAG}" \
               --notes "Pre-built static Linux binaries (amd64 & arm64, CGO_ENABLED=0) with SHA256SUMS. Zero Go required on target servers."
           fi

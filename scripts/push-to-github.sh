@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-click push to https://github.com/behzadtaghdisi/Nexus.git (v5.2.0)
+# One-click push to https://github.com/behzadtaghdisi/Nexus.git (v5.2.1)
 set -euo pipefail
 
 DEFAULT_REPO="https://github.com/behzadtaghdisi/Nexus.git"
@@ -18,6 +18,6 @@ else
 fi
 
 git add -A
-git commit -m "Nexus Tunnel v5.2.0 - Clean v5.1.4 Mux-Free Core + Fixed Zero-Go Pre-Built Release Installer & 1-Click SSH Deploy" || echo "Nothing new to commit."
+git commit -m "Nexus Tunnel v5.2.1 - Battle-Hardened Max-DPI XHTTP-H2, Auto-Reload Updater, Latest Release Fix & OpenVPN Revert" || echo "Nothing new to commit."
 git push -u origin main --force
-echo "✔ Successfully pushed v5.2.0 to ${REPO_URL}!"
+echo "✔ Successfully pushed v5.2.1 to ${REPO_URL}!"

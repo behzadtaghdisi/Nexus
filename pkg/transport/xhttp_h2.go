@@ -26,6 +26,8 @@ var defaultXHTTP2Paths = []string{
 	"/cdn/static/bundles",
 	"/v1/metrics/collect",
 	"/content/chunks/live",
+	"/static/js/runtime",
+	"/graphql/batch",
 }
 
 type XHTTP2Config struct {
@@ -49,10 +51,10 @@ type XHTTP2Transport struct {
 
 func NewXHTTP2Transport(cfg XHTTP2Config) *XHTTP2Transport {
 	if cfg.H2Conns <= 0 {
-		cfg.H2Conns = 4
+		cfg.H2Conns = 6
 	}
 	if cfg.IdleStreams <= 0 {
-		cfg.IdleStreams = 12
+		cfg.IdleStreams = 16
 	}
 	pool := cfg.AdaptiveSNI
 	if pool == nil {
@@ -72,9 +74,10 @@ type h2Lane struct {
 	raw         net.Conn
 	sni         string
 	ua          string
+	retireAt    time.Time // jittered max-age (4-7m) evades stateful DPI duration heuristics
 	activeIdle  atomic.Int64
 	activeFlows atomic.Int64
-	consecFails atomic.Int32 // P0-7 fix: require >=3 consecutive fails before evicting!
+	consecFails atomic.Int32
 	draining    atomic.Bool
 	dead        atomic.Bool
 	closeOnce   sync.Once
@@ -109,7 +112,9 @@ func (t *XHTTP2Transport) dialH2Lane(ctx context.Context, addr string, sid [8]by
 	fp := t.cfg.Fingerprints[int(n)%len(t.cfg.Fingerprints)]
 
 	t0 := time.Now()
-	uConn, err := dialAuthenticatedTLS(ctx, addr, chosenSNI, []string{"h2"}, fp, LaneRoleXHTTP2, sid, t.cfg.TCPNotsentLowat, t.cfg.TLSFragment, t.cfg.Auth)
+	// Browser-identical ALPN ["h2", "http/1.1"] (Edge prefers "h2" so it always negotiates h2
+	// without exposing an anomalous h2-only JA3/JA4 ClientHello fingerprint to DPI!).
+	uConn, err := dialAuthenticatedTLS(ctx, addr, chosenSNI, []string{"h2", "http/1.1"}, fp, LaneRoleXHTTP2, sid, t.cfg.TCPNotsentLowat, t.cfg.TLSFragment, t.cfg.Auth)
 	if err != nil {
 		t.sniPool.ReportFailure(chosenSNI)
 		return nil, fmt.Errorf("xhttp-h2 %w", err)
@@ -117,8 +122,9 @@ func (t *XHTTP2Transport) dialH2Lane(ctx context.Context, addr string, sid [8]by
 	t.sniPool.ReportSuccess(chosenSNI, time.Since(t0))
 
 	h2Tr := &http2.Transport{
-		ReadIdleTimeout: 15 * time.Second,
-		PingTimeout:     10 * time.Second,
+		ReadIdleTimeout:    8 * time.Second,
+		PingTimeout:        4 * time.Second,
+		DisableCompression: true,
 	}
 	h2c, err := h2Tr.NewClientConn(uConn)
 	if err != nil {
@@ -126,11 +132,12 @@ func (t *XHTTP2Transport) dialH2Lane(ctx context.Context, addr string, sid [8]by
 		return nil, fmt.Errorf("xhttp-h2 client conn: %w", err)
 	}
 	return &h2Lane{
-		id:  n,
-		h2c: h2c,
-		raw: uConn,
-		sni: chosenSNI,
-		ua:  userAgentForFingerprint(fp),
+		id:       n,
+		h2c:      h2c,
+		raw:      uConn,
+		sni:      chosenSNI,
+		ua:       userAgentForFingerprint(fp),
+		retireAt: time.Now().Add(time.Duration(randRange(240, 420)) * time.Second),
 	}, nil
 }
 
@@ -143,20 +150,25 @@ func (t *XHTTP2Transport) openH2Stream(ctx, sessCtx context.Context, lane *h2Lan
 	if p == "" {
 		p = defaultXHTTP2Paths[int(t.idx.Add(1))%len(defaultXHTTP2Paths)]
 	}
+	urlStr := fmt.Sprintf("https://%s%s?v=%s&t=%d", host, p, randomHexID(4), time.Now().Unix())
 
 	reqCtx, reqCancel := context.WithCancel(sessCtx)
 	pr, pw := io.Pipe()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "https://"+host+p, pr)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, urlStr, pr)
 	if err != nil {
 		reqCancel()
 		return nil, err
 	}
 	req.Header.Set("User-Agent", lane.ua)
 	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("Accept", "*/*")
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	req.Header.Set("Cache-Control", "no-cache")
 	req.Header.Set("Origin", "https://"+host)
 	req.Header.Set("Referer", fmt.Sprintf("https://%s/app/%s", host, randomHexID(4)))
-	req.Header.Set("Cookie", fmt.Sprintf("_ch=%s; _ctx=%s", mode, randomAlnum(48, 160)))
+	req.Header.Set("Cookie", fmt.Sprintf("_ch=%s; _ctx=%s", mode, randomAlnum(48, 220)))
+	req.Header.Set("X-Padding", randomAlnum(32, 240))
+	req.Header.Set("Sec-Fetch-Dest", "empty")
 	req.Header.Set("Sec-Fetch-Mode", "cors")
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 
@@ -254,12 +266,16 @@ func (t *XHTTP2Transport) Dial(ctx context.Context, addr string) (core.Session, 
 	}
 
 	sess.fillInitialIdleStreams(ctx)
+	if sess.LiveLanes() == 0 {
+		_ = sess.Close()
+		return nil, errors.New("xhttp-h2 dial failed: all lanes blackholed during warmup")
+	}
 	sess.startCoreMaintainer()
 	return sess, nil
 }
 
 // ============================================================================
-// XHTTP2Session — Production-Hardened Native HTTP/2 Pool Session
+// XHTTP2Session — Production-Hardened Max-DPI Native HTTP/2 Pool Session
 // ============================================================================
 
 type XHTTP2Session struct {
@@ -268,12 +284,14 @@ type XHTTP2Session struct {
 	addr     string
 	tr       *XHTTP2Transport
 
-	mu        sync.Mutex
-	lanes     []*h2Lane
-	edgeIdle  []*idleDirectConn
-	laneRR    atomic.Uint64
-	idleCount atomic.Int64
-	activeCnt atomic.Int64
+	mu         sync.Mutex
+	lanes      []*h2Lane
+	edgeIdle   []*idleDirectConn
+	laneRR     atomic.Uint64
+	idleCount  atomic.Int64
+	activeCnt  atomic.Int64
+	burstUntil atomic.Int64
+	announced  atomic.Bool
 
 	idleAvailCh chan struct{}
 	acceptCh    chan net.Conn
@@ -320,6 +338,10 @@ func (s *XHTTP2Session) ID() [8]byte                 { return s.id }
 func (s *XHTTP2Session) Protocol() core.ProtocolType { return core.ProtoXHTTP }
 func (s *XHTTP2Session) Done() <-chan struct{}       { return s.closed }
 
+func (s *XHTTP2Session) markAnnounced() bool {
+	return s.announced.CompareAndSwap(false, true)
+}
+
 func (s *XHTTP2Session) LiveLanes() int {
 	if s.isServer {
 		return int(s.idleCount.Load())
@@ -353,13 +375,7 @@ func (s *XHTTP2Session) addCoreLane(l *h2Lane) {
 	s.mu.Unlock()
 }
 
-// P0-7 fix: Record failure against a lane; only retire & gracefully drain after
-// >=3 consecutive failures (or if the underlying H2 ClientConn is already closed).
-func (s *XHTTP2Session) recordLaneFailure(target *h2Lane) {
-	fails := target.consecFails.Add(1)
-	if fails < 3 && target.h2c.CanTakeNewRequest() {
-		return
-	}
+func (s *XHTTP2Session) evictLane(target *h2Lane, grace time.Duration) {
 	s.mu.Lock()
 	for i, l := range s.lanes {
 		if l == target {
@@ -368,8 +384,28 @@ func (s *XHTTP2Session) recordLaneFailure(target *h2Lane) {
 		}
 	}
 	s.mu.Unlock()
-	target.drainAndClose(15 * time.Second)
+	if grace <= 0 {
+		target.close()
+	} else {
+		target.drainAndClose(grace)
+	}
 	s.triggerReplenish()
+}
+
+// recordLaneFailure immediately evicts a silently DPI-blackholed H2 lane
+// (context.DeadlineExceeded or closed h2c) instead of letting it poison
+// future streams for 25s; transient non-timeout errors tolerate 1 retry.
+func (s *XHTTP2Session) recordLaneFailure(target *h2Lane, err error) {
+	fails := target.consecFails.Add(1)
+	blackholed := errors.Is(err, context.DeadlineExceeded) || !target.h2c.CanTakeNewRequest()
+	if !blackholed && fails < 2 {
+		return
+	}
+	grace := 15 * time.Second
+	if blackholed {
+		grace = 3 * time.Second
+	}
+	s.evictLane(target, grace)
 }
 
 func (s *XHTTP2Session) triggerReplenish() {
@@ -382,7 +418,7 @@ func (s *XHTTP2Session) triggerReplenish() {
 	}
 }
 
-func (s *XHTTP2Session) pickCoreLane() *h2Lane {
+func (s *XHTTP2Session) pickCoreLaneExcluding(skip map[*h2Lane]bool) *h2Lane {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.lanes) == 0 {
@@ -391,11 +427,15 @@ func (s *XHTTP2Session) pickCoreLane() *h2Lane {
 	start := int(s.laneRR.Add(1)) % len(s.lanes)
 	for i := 0; i < len(s.lanes); i++ {
 		l := s.lanes[(start+i)%len(s.lanes)]
-		if !l.dead.Load() && !l.draining.Load() {
+		if !l.dead.Load() && !l.draining.Load() && (skip == nil || !skip[l]) {
 			return l
 		}
 	}
 	return nil
+}
+
+func (s *XHTTP2Session) pickCoreLane() *h2Lane {
+	return s.pickCoreLaneExcluding(nil)
 }
 
 func (s *XHTTP2Session) openCoreIdleStream(ctx context.Context, lane *h2Lane) error {
@@ -410,7 +450,10 @@ func (s *XHTTP2Session) openCoreIdleStream(ctx context.Context, lane *h2Lane) er
 	return nil
 }
 
+// Staggered warmup (max 4 concurrent with 15-40ms pacing) avoids blasting 16
+// simultaneous POST frames in 1ms and immediately prunes DPI-blackholed lanes.
 func (s *XHTTP2Session) fillInitialIdleStreams(ctx context.Context) {
+	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
 	for i := 0; i < s.tr.cfg.IdleStreams; i++ {
 		lane := s.pickCoreLane()
@@ -418,12 +461,30 @@ func (s *XHTTP2Session) fillInitialIdleStreams(ctx context.Context) {
 			break
 		}
 		wg.Add(1)
-		go func(l *h2Lane) {
+		go func(idx int, l *h2Lane) {
 			defer wg.Done()
-			oCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-			_ = s.openCoreIdleStream(oCtx, l)
+			if idx > 0 {
+				jitterSleep(ctx, int64(15+(idx%4)*8), int64(35+(idx%4)*10))
+			}
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			if l.dead.Load() || l.draining.Load() {
+				l = s.pickCoreLane()
+				if l == nil {
+					return
+				}
+			}
+			oCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			err := s.openCoreIdleStream(oCtx, l)
 			cancel()
-		}(lane)
+			if err != nil {
+				s.recordLaneFailure(l, err)
+			}
+		}(i, lane)
 	}
 	wg.Wait()
 }
@@ -431,7 +492,10 @@ func (s *XHTTP2Session) fillInitialIdleStreams(ctx context.Context) {
 func (s *XHTTP2Session) waitCoreH2Idle(lane *h2Lane, st *h2ClientStreamConn) {
 	defer func() {
 		lane.activeIdle.Add(-1)
-		s.idleCount.Add(-1)
+		cnt := s.idleCount.Add(-1)
+		if cnt <= 2 {
+			s.burstUntil.Store(time.Now().Add(60 * time.Second).UnixNano())
+		}
 		s.triggerReplenish()
 	}()
 
@@ -496,7 +560,7 @@ func (s *XHTTP2Session) waitCoreH2Idle(lane *h2Lane, st *h2ClientStreamConn) {
 
 func (s *XHTTP2Session) startCoreMaintainer() {
 	go func() {
-		tk := time.NewTicker(3 * time.Second)
+		tk := time.NewTicker(2 * time.Second)
 		defer tk.Stop()
 		for {
 			select {
@@ -508,9 +572,33 @@ func (s *XHTTP2Session) startCoreMaintainer() {
 			if s.draining.Load() {
 				return
 			}
+
+			// Proactive max-age rotation (at most 1 aging H2 lane per tick):
+			// dials a fresh uTLS connection FIRST, then gracefully drains the old one
+			// so stateful DPI never sees a long-lived multiplexed socket!
+			now := time.Now()
+			var aging *h2Lane
+			s.mu.Lock()
+			for _, l := range s.lanes {
+				if !l.dead.Load() && !l.draining.Load() && now.After(l.retireAt) {
+					aging = l
+					break
+				}
+			}
+			s.mu.Unlock()
+			if aging != nil {
+				dCtx, cancel := context.WithTimeout(s.ctx, 8*time.Second)
+				fresh, err := s.tr.dialH2Lane(dCtx, s.addr, s.id)
+				cancel()
+				if err == nil {
+					s.addCoreLane(fresh)
+					s.evictLane(aging, 20*time.Second)
+				}
+			}
+
 			missingLanes := s.tr.cfg.H2Conns - s.LiveLanes()
-			if missingLanes > 2 {
-				missingLanes = 2
+			if missingLanes > 3 {
+				missingLanes = 3
 			}
 			for i := 0; i < missingLanes; i++ {
 				dCtx, cancel := context.WithTimeout(s.ctx, 8*time.Second)
@@ -522,28 +610,32 @@ func (s *XHTTP2Session) startCoreMaintainer() {
 				s.addCoreLane(l)
 			}
 
-			missingIdle := s.tr.cfg.IdleStreams - int(s.idleCount.Load())
-			if missingIdle > 8 {
-				missingIdle = 8
+			targetIdle := s.tr.cfg.IdleStreams
+			if time.Now().UnixNano() < s.burstUntil.Load() {
+				targetIdle = targetIdle + targetIdle/2
+			}
+			missingIdle := targetIdle - int(s.idleCount.Load())
+			if missingIdle > 10 {
+				missingIdle = 10
 			}
 			for i := 0; i < missingIdle; i++ {
 				lane := s.pickCoreLane()
 				if lane == nil {
 					break
 				}
-				oCtx, cancel := context.WithTimeout(s.ctx, 6*time.Second)
+				oCtx, cancel := context.WithTimeout(s.ctx, 4*time.Second)
 				err := s.openCoreIdleStream(oCtx, lane)
 				cancel()
 				if err != nil {
-					s.recordLaneFailure(lane)
+					s.recordLaneFailure(lane, err)
 				}
 			}
 		}
 	}()
 }
 
-// ProbeLanes probes each H2 connection with threshold-based eviction (P0-7 fix:
-// never kills active downloads on a single transient timeout!).
+// ProbeLanes probes each H2 connection in parallel and immediately evicts
+// silently blackholed lanes while keeping healthy lanes serving traffic.
 func (s *XHTTP2Session) ProbeLanes(ctx context.Context, probe core.LaneProbeFunc) (alive, total int, avgRTT time.Duration, err error) {
 	if s.isServer {
 		if s.LiveLanes() < 2 && s.activeCnt.Load() > 0 {
@@ -582,7 +674,7 @@ func (s *XHTTP2Session) ProbeLanes(ctx context.Context, probe core.LaneProbeFunc
 			defer wg.Done()
 			st, oerr := s.tr.openH2Stream(ctx, s.ctx, l, "ctrl")
 			if oerr != nil {
-				s.recordLaneFailure(l)
+				s.recordLaneFailure(l, oerr)
 				mu.Lock()
 				lastErr = oerr
 				mu.Unlock()
@@ -592,7 +684,7 @@ func (s *XHTTP2Session) ProbeLanes(ctx context.Context, probe core.LaneProbeFunc
 			rtt, perr := probe(ctx, wrapped)
 			_ = wrapped.Close()
 			if perr != nil {
-				s.recordLaneFailure(l)
+				s.recordLaneFailure(l, perr)
 				mu.Lock()
 				lastErr = perr
 				mu.Unlock()
@@ -630,12 +722,11 @@ func (s *XHTTP2Session) AddEdgeIdleStream(st net.Conn) {
 	s.pushEdgeIdle(&idleDirectConn{
 		conn:      st,
 		createdAt: now,
-		retireAt:  jitteredRetireAt(now, 25*time.Minute),
+		retireAt:  jitteredRetireAt(now, 15*time.Minute),
 		lastCheck: now,
 	})
 }
 
-// pushEdgeIdle preserves the original createdAt & retireAt (fixes P1 createdAt reset bug!)
 func (s *XHTTP2Session) pushEdgeIdle(it *idleDirectConn) {
 	s.mu.Lock()
 	if s.draining.Load() {
@@ -678,8 +769,6 @@ func (s *XHTTP2Session) popEdgeIdle() *idleDirectConn {
 	return it
 }
 
-// P0-5 + P1 fix: check at most 2 streams every 5s in parallel and push back
-// the SAME item with preserved createdAt & jittered retireAt!
 func (s *XHTTP2Session) edgeIdleKeeper() {
 	tk := time.NewTicker(5 * time.Second)
 	defer tk.Stop()
@@ -695,7 +784,7 @@ func (s *XHTTP2Session) edgeIdleKeeper() {
 			s.mu.Lock()
 			kept := make([]*idleDirectConn, 0, len(s.edgeIdle))
 			for _, it := range s.edgeIdle {
-				if len(batch) < 2 && (now.After(it.retireAt) || now.Sub(it.lastCheck) >= 25*time.Second) {
+				if len(batch) < 2 && (now.After(it.retireAt) || now.Sub(it.lastCheck) >= 20*time.Second) {
 					batch = append(batch, it)
 				} else {
 					kept = append(kept, it)
@@ -790,6 +879,8 @@ func (s *XHTTP2Session) OpenStream(ctx context.Context) (net.Conn, error) {
 	return nil, errors.New("xhttp-h2 failed to claim idle stream")
 }
 
+// OpenControlStream on Core tries up to 3 distinct live H2 lanes so a single
+// DPI-blackholed TCP connection never causes initial ping or ActiveSync to fail!
 func (s *XHTTP2Session) OpenControlStream(ctx context.Context) (net.Conn, error) {
 	if s.draining.Load() {
 		return nil, errors.New("xhttp-h2 session draining")
@@ -797,17 +888,38 @@ func (s *XHTTP2Session) OpenControlStream(ctx context.Context) (net.Conn, error)
 	if s.isServer {
 		return s.OpenStream(ctx)
 	}
-	lane := s.pickCoreLane()
-	if lane == nil {
-		return nil, errors.New("xhttp-h2 no live connection")
+	tried := make(map[*h2Lane]bool, 3)
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if ctx.Err() != nil {
+			break
+		}
+		lane := s.pickCoreLaneExcluding(tried)
+		if lane == nil {
+			break
+		}
+		tried[lane] = true
+
+		attemptCtx := ctx
+		var cancel context.CancelFunc
+		if attempt < 2 && s.LiveLanes() > len(tried) {
+			attemptCtx, cancel = context.WithTimeout(ctx, 2200*time.Millisecond)
+		}
+		st, err := s.tr.openH2Stream(attemptCtx, s.ctx, lane, "ctrl")
+		if cancel != nil {
+			cancel()
+		}
+		if err == nil {
+			lane.consecFails.Store(0)
+			return newStealthStreamConn(st, nil), nil
+		}
+		s.recordLaneFailure(lane, err)
+		lastErr = err
 	}
-	st, err := s.tr.openH2Stream(ctx, s.ctx, lane, "ctrl")
-	if err != nil {
-		s.recordLaneFailure(lane)
-		return nil, err
+	if lastErr == nil {
+		lastErr = errors.New("xhttp-h2 no live connection")
 	}
-	lane.consecFails.Store(0)
-	return newStealthStreamConn(st, nil), nil
+	return nil, lastErr
 }
 
 func (s *XHTTP2Session) AcceptStream(ctx context.Context) (net.Conn, error) {
@@ -821,8 +933,6 @@ func (s *XHTTP2Session) AcceptStream(ctx context.Context) (net.Conn, error) {
 	}
 }
 
-// Drain closes ONLY idle pre-opened streams immediately and waits for active
-// user flows to finish cleanly (symmetric with DirectSession.Drain!).
 func (s *XHTTP2Session) Drain(timeout time.Duration) error {
 	s.draining.Store(true)
 	s.mu.Lock()
@@ -893,13 +1003,13 @@ func NewXHTTP2EdgeRegistry(onNew func(core.Session)) *XHTTP2EdgeRegistry {
 	}
 }
 
-func (r *XHTTP2EdgeRegistry) getOrCreate(sid [8]byte) (*XHTTP2Session, bool) {
+func (r *XHTTP2EdgeRegistry) getOrCreate(sid [8]byte) *XHTTP2Session {
 	r.mu.Lock()
 	now := time.Now()
 	if exp, dead := r.closedSIDs[sid]; dead {
 		if now.Before(exp) {
 			r.mu.Unlock()
-			return nil, false
+			return nil
 		}
 		delete(r.closedSIDs, sid)
 	}
@@ -924,25 +1034,22 @@ func (r *XHTTP2EdgeRegistry) getOrCreate(sid [8]byte) (*XHTTP2Session, bool) {
 		}(sid, sess)
 	}
 	r.mu.Unlock()
-	return sess, !exists
+	return sess
 }
 
 func (r *XHTTP2EdgeRegistry) ServeConn(sid [8]byte, tlsConn net.Conn) {
-	sess, isNew := r.getOrCreate(sid)
+	sess := r.getOrCreate(sid)
 	if sess == nil {
 		_ = tlsConn.Close()
 		return
-	}
-	if isNew && r.onNew != nil {
-		r.onNew(sess)
 	}
 
 	h2Srv := &http2.Server{
 		MaxUploadBufferPerConnection: 16 << 20,
 		MaxUploadBufferPerStream:     4 << 20,
 		MaxConcurrentStreams:         1024,
-		ReadIdleTimeout:              15 * time.Second,
-		PingTimeout:                  10 * time.Second,
+		ReadIdleTimeout:              8 * time.Second,
+		PingTimeout:                  4 * time.Second,
 	}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.Method != http.MethodPost {
@@ -957,6 +1064,7 @@ func (r *XHTTP2EdgeRegistry) ServeConn(sid [8]byte, tlsConn net.Conn) {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("ETag", `W/"`+randomAlnum(40, 140)+`"`)
+		w.Header().Set("X-Padding", randomAlnum(32, 200))
 		w.Header().Set("X-Request-Id", randomHexID(12))
 		w.WriteHeader(http.StatusOK)
 		flusher.Flush()
@@ -981,6 +1089,11 @@ func (r *XHTTP2EdgeRegistry) ServeConn(sid [8]byte, tlsConn net.Conn) {
 			sess.DeliverInboundControl(sc)
 		} else {
 			sess.AddEdgeIdleStream(sc)
+		}
+		// Only announce session to failover engine AFTER the first real HTTP/2
+		// stream arrives (eliminates premature switch to empty lanes=0 sessions!).
+		if sess.markAnnounced() && r.onNew != nil {
+			r.onNew(sess)
 		}
 
 		select {
@@ -1041,11 +1154,6 @@ func (c *h2ClientStreamConn) Close() error {
 		c.closed.Store(true)
 		c.dl.stop()
 		_ = c.w.Close()
-		// After a clean CloseWrite(), allow the HTTP/2 server (Edge) to finish
-		// consuming our final DATA(streamOpFIN, END_STREAM) frame and close the
-		// response stream cleanly before calling r.Close()/cancel() — otherwise
-		// golang.org/x/net/http2 immediately emits RST_STREAM(CANCEL) which can
-		// abort Edge's unread tail with "stream error: stream ID N; CANCEL".
 		if c.wrClosed.Load() && !c.aborted.Load() && c.rmu.TryLock() {
 			go func() {
 				defer c.rmu.Unlock()

@@ -272,7 +272,7 @@ func runBench(args []string) {
 	dur := fs.Duration("dur", 12*time.Second, "Duration per phase")
 	_ = fs.Parse(args)
 
-	fmt.Printf("== Nexus v5.2.0 Full Benchmark -> %s (%d conns, %s/phase) ==\n", *addr, *conns, *dur)
+	fmt.Printf("== Nexus v5.2.1 Full Benchmark -> %s (%d conns, %s/phase) ==\n", *addr, *conns, *dur)
 	idleAvg, idleJit, idleMax, n := measurePing(*addr, make(chan struct{}), 15)
 	if n == 0 {
 		fmt.Println("ERROR: cannot reach nexus-bench sink on", *addr)

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # ==============================================================================
-#  ⚡ NEXUS TUNNEL v5.2.0 — Modern Anti-DPI Reverse Tunnel Manager
+#  ⚡ NEXUS TUNNEL v5.2.1 — Modern Anti-DPI Reverse Tunnel Manager
 #  Mux-Free REALITY-Direct (AnyTLS) | Native XHTTP-H2 | AES-GCM QUIC-v2 | SNI Engine
 # ==============================================================================
 set -euo pipefail
 
-VERSION="v5.2.0"
+VERSION="v5.2.1"
 INSTALL_DIR="/opt/nexus-tunnel"
 BIN_DIR="/usr/local/bin"
 CONFIG_ROOT="/etc/nexus-tunnel"
@@ -854,20 +854,20 @@ sni_scanner_menu() {
 # [11] OPENVPN / WI-FI MTU AUTO-FIXER & DIAGNOSTICS
 # ==============================================================================
 openvpn_wifi_fixer() {
-    echo -e "${C_CYAN}${C_BOLD}── OpenVPN Wi-Fi Fixer (Fixes 'Connects on Wi-Fi but No Internet') ──${C_RESET}"
-    echo -e "${C_YELLOW}Why OpenVPN connects on Iran Wi-Fi (PPPoE) but passes zero data:${C_RESET}"
-    echo "  • OpenVPN handshake packets are small (~200B), so it connects (UDP=1)."
-    echo "  • Data packets with default tun-mtu 1500 exceed Iran Wi-Fi PPPoE MTU (1452-1492B)"
-    echo "    and get silently dropped by the Wi-Fi ISP/router!"
+    echo -e "${C_CYAN}${C_BOLD}── OpenVPN Wi-Fi MTU & Low-Ping Optimizer (Apply / Revert) ──${C_RESET}"
+    echo -e "${C_YELLOW}Why OpenVPN connects on Iran Wi-Fi (PPPoE) or suffers high download ping:${C_RESET}"
+    echo "  • Default tun-mtu 1500 exceeds Iran Wi-Fi PPPoE MTU (1452-1492B) -> silent drops."
+    echo "  • Fixed large sndbuf/rcvbuf (393216) causes internal bufferbloat during downloads."
+    echo "  • Setting sndbuf 0 / rcvbuf 0 lets Linux BBR + CAKE manage queues with low ping."
     echo ""
-    echo -e "${C_GREEN}Exact Fix (apply on Foreign OpenVPN server.conf + Client .ovpn):${C_RESET}"
+    echo -e "${C_GREEN}Recommended Settings (Foreign server.conf + Client .ovpn):${C_RESET}"
     echo "  tun-mtu 1300"
     echo "  mssfix 1240"
     echo "  fragment 0"
-    echo "  sndbuf 393216"
-    echo "  rcvbuf 393216"
+    echo "  sndbuf 0"
+    echo "  rcvbuf 0"
     echo "  fast-io"
-    echo -e "${C_DIM}Tip: If your Wi-Fi ISP blocks UDP entirely, switch OpenVPN to 'proto tcp' over Nexus reality-direct/xhttp-h2.${C_RESET}"
+    echo -e "${C_DIM}Tip: Calibrate CAKE bandwidth in [10] on your Foreign server to eliminate loaded download ping.${C_RESET}"
     echo ""
 
     local ovpn_cfg=""
@@ -876,25 +876,51 @@ openvpn_wifi_fixer() {
     done
 
     if [[ -n "$ovpn_cfg" ]]; then
-        echo -e "${C_CYAN}Detected OpenVPN server config on this host: ${ovpn_cfg}${C_RESET}"
-        read -rp "Auto-apply Wi-Fi safe tun-mtu 1300 & mssfix 1240 to ${ovpn_cfg} (with backup)? (y/n) [n]: " fix_ovpn
-        if [[ "$fix_ovpn" =~ ^[Yy]$ ]]; then
-            cp "$ovpn_cfg" "${ovpn_cfg}.pre-nexus.bak"
-            sed -i -E '/^(tun-mtu|mssfix|fragment|sndbuf|rcvbuf|fast-io)\b/d' "$ovpn_cfg"
-            cat >> "$ovpn_cfg" <<EOF
+        echo -e "${C_CYAN}Detected OpenVPN server config: ${ovpn_cfg}${C_RESET}"
+        local has_bak="no"
+        [[ -f "${ovpn_cfg}.pre-nexus.bak" ]] && has_bak="yes"
+        echo "  1) Apply Wi-Fi MTU (1300) + Low-Ping Buffer Fix (sndbuf 0 / rcvbuf 0)"
+        if [[ "$has_bak" == "yes" ]]; then
+            echo -e "  2) ${C_YELLOW}Revert to Original Backup (${ovpn_cfg}.pre-nexus.bak)${C_RESET}"
+        else
+            echo -e "  2) ${C_DIM}Revert (no .pre-nexus.bak backup found yet)${C_RESET}"
+        fi
+        echo "  0) Back"
+        local oc
+        read -rp "Select [0]: " oc
+        case "${oc:-0}" in
+            1)
+                if [[ ! -f "${ovpn_cfg}.pre-nexus.bak" ]]; then
+                    cp "$ovpn_cfg" "${ovpn_cfg}.pre-nexus.bak"
+                fi
+                sed -i -E '/^# Added by Nexus Tunnel /d' "$ovpn_cfg"
+                sed -i -E '/^(tun-mtu|mssfix|fragment|sndbuf|rcvbuf|fast-io)\b/d' "$ovpn_cfg"
+                cat >> "$ovpn_cfg" <<EOF
 
-# Added by Nexus Tunnel ${VERSION} Wi-Fi PPPoE Fix
+# Added by Nexus Tunnel ${VERSION} Wi-Fi PPPoE & Low-Ping Fix
 tun-mtu 1300
 mssfix 1240
 fragment 0
-sndbuf 393216
-rcvbuf 393216
+sndbuf 0
+rcvbuf 0
 fast-io
 EOF
-            systemctl restart openvpn-server@server 2>/dev/null || systemctl restart openvpn@server 2>/dev/null || systemctl restart openvpn 2>/dev/null || true
-            echo -e "${C_GREEN}✔ Applied to ${ovpn_cfg} (backup: ${ovpn_cfg}.pre-nexus.bak) & restarted OpenVPN!${C_RESET}"
-            echo -e "${C_YELLOW}  Also add 'tun-mtu 1300' and 'mssfix 1240' inside your client .ovpn file!${C_RESET}"
-        fi
+                systemctl restart openvpn-server@server 2>/dev/null || systemctl restart openvpn@server 2>/dev/null || systemctl restart openvpn 2>/dev/null || true
+                echo -e "${C_GREEN}✔ Applied low-ping MTU fix to ${ovpn_cfg} (original backup kept at ${ovpn_cfg}.pre-nexus.bak) & restarted OpenVPN!${C_RESET}"
+                echo -e "${C_YELLOW}  Also set 'tun-mtu 1300', 'mssfix 1240', 'sndbuf 0', 'rcvbuf 0' in your client .ovpn file!${C_RESET}"
+                ;;
+            2)
+                if [[ ! -f "${ovpn_cfg}.pre-nexus.bak" ]]; then
+                    echo -e "${C_RED}✖ No backup file found at ${ovpn_cfg}.pre-nexus.bak.${C_RESET}"
+                    return 1
+                fi
+                mv -f "${ovpn_cfg}.pre-nexus.bak" "$ovpn_cfg"
+                systemctl restart openvpn-server@server 2>/dev/null || systemctl restart openvpn@server 2>/dev/null || systemctl restart openvpn 2>/dev/null || true
+                echo -e "${C_GREEN}✔ Reverted ${ovpn_cfg} to original pre-Nexus config & restarted OpenVPN!${C_RESET}"
+                ;;
+            0) return 0 ;;
+            *) echo -e "${C_RED}Invalid option.${C_RESET}" ;;
+        esac
     else
         echo -e "${C_DIM}(No local /etc/openvpn/server.conf found on this host — run this on the Foreign OpenVPN server or edit manually.)${C_RESET}"
     fi
@@ -1118,8 +1144,9 @@ install_systemd_templates() {
     cat > "/etc/systemd/system/nexus-edge@.service" <<EOF
 [Unit]
 Description=Nexus Tunnel Edge (%i) — Modern Anti-DPI Reverse Tunnel
-After=network-online.target
-Wants=network-online.target
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -1139,8 +1166,9 @@ EOF
     cat > "/etc/systemd/system/nexus-core@.service" <<EOF
 [Unit]
 Description=Nexus Tunnel Core (%i) — Modern Anti-DPI Reverse Tunnel
-After=network-online.target
-Wants=network-online.target
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -1292,7 +1320,17 @@ release_asset_urls() {
     local asset="$1"
     local slug="${GITHUB_REPO#https://github.com/}"
     slug="${slug%.git}"
-    local direct="https://github.com/${slug}/releases/latest/download/${asset}"
+    local ipf tag="" direct
+    ipf="$(curl_ip_flag)"
+    # Resolve exact latest tag first so CDN mirrors NEVER serve a stale cached 'latest' tarball!
+    tag="$(curl ${ipf:+$ipf} -fsSL -I --http1.1 --connect-timeout 4 --max-time 6 \
+        "https://github.com/${slug}/releases/latest" 2>/dev/null \
+        | awk -F'/tag/' 'tolower($0) ~ /^location:/ {gsub(/\r/,"",$2); print $2; exit}' || true)"
+    if [[ -n "$tag" ]]; then
+        direct="https://github.com/${slug}/releases/download/${tag}/${asset}"
+    else
+        direct="https://github.com/${slug}/releases/latest/download/${asset}"
+    fi
     echo "$direct"
     echo "https://ghfast.top/${direct}"
     echo "https://gh-proxy.com/${direct}"
@@ -1398,7 +1436,9 @@ install_prebuilt_release() {
 
     install_systemd_templates
     restart_running_tunnels
-    echo -e "${C_GREEN}✔ Fast binary install complete! (Zero Go needed — ready for [2] Edge or [3] Core)${C_RESET}"
+    local new_ver
+    new_ver="$(grep -m1 '^VERSION=' "${BIN_DIR}/nexus" 2>/dev/null | cut -d'"' -f2 || echo "${VERSION}")"
+    echo -e "${C_GREEN}✔ Fast binary install complete! Installed version: ${C_BOLD}${new_ver}${C_RESET}${C_GREEN} (Zero Go needed)${C_RESET}"
 }
 
 # Built-in 1-Click Remote Deployer: run on Foreign (Core) server to push verified static
@@ -1477,8 +1517,20 @@ install_or_update_menu() {
     local ic
     read -rp "Select [1]: " ic
     case "${ic:-1}" in
-        1) install_prebuilt_release ;;
-        2) build_project ;;
+        1)
+            if install_prebuilt_release && [[ -x "${BIN_DIR}/nexus" ]]; then
+                echo -e "${C_CYAN}▶ Auto-reloading Nexus menu with newly installed version...${C_RESET}"
+                sleep 1
+                exec "${BIN_DIR}/nexus"
+            fi
+            ;;
+        2)
+            if build_project && [[ -x "${BIN_DIR}/nexus" ]]; then
+                echo -e "${C_CYAN}▶ Auto-reloading Nexus menu with newly built version...${C_RESET}"
+                sleep 1
+                exec "${BIN_DIR}/nexus"
+            fi
+            ;;
         3) deploy_remote_server ;;
         0) return 0 ;;
         *) echo -e "${C_RED}Invalid option.${C_RESET}" ;;
@@ -2238,7 +2290,7 @@ main_menu() {
         echo -e "  ${C_YELLOW}[8]${C_RESET}  ${C_BOLD}Underground SNI Scanner${C_RESET} (Test 40+ Clean TLS1.3+H2 SNIs & Auto-Apply)"
         echo -e "  ${C_GREEN}[9]${C_RESET}  Speedtest, Loaded Download/Upload Ping & UDP Jitter Benchmark"
         echo -e "  ${C_GREEN}[10]${C_RESET} Anti-Bufferbloat Kernel & Auto CAKE Bandwidth Calibrator (BBR + CAKE)"
-        echo -e "  ${C_YELLOW}[11]${C_RESET} OpenVPN Wi-Fi MTU Auto-Fixer (Fixes 'Connects on Wi-Fi, No Data')"
+        echo -e "  ${C_YELLOW}[11]${C_RESET} OpenVPN Wi-Fi MTU & Low-Ping Optimizer (Apply / Revert)"
         echo -e "  ${C_GREEN}[12]${C_RESET} Service Control, Logs, Config, Web Dashboard & Go Tests"
         echo -e "  ${C_RED}[13]${C_RESET} Complete Uninstall (ALL Tunnels + 100% OS/FW/Kernel Revert)"
         echo -e "  ${C_DIM}[0]${C_RESET}  Exit"

@@ -20,7 +20,7 @@ import (
 	"nexus-tunnel/pkg/transport"
 )
 
-const version = "v5.2.0"
+const version = "v5.2.1"
 
 func resolveCoreProtocols(enabled, prefer []string) []core.ProtocolType {
 	defaults := []core.ProtocolType{core.ProtoReality, core.ProtoXHTTP}
